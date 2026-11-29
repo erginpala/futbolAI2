@@ -1,0 +1,26 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Yerel ve yeniden üretilebilir model/özellik cache'leri
+models_cache/*.pkl
+models_cache/*_meta.json
+models_cache/*_ts.txt
+squad_cache/*.bak
+squad_cache/*_squads.json
+
+# Gizli anahtarlar, geçici dosyalar ve arşivlenen modüller
+bot_token.txt
+*token*.txt
+.env
+_archive_telegram/
+scratch/
+backtest_results_e0_t1.txt
+test_ensemble.py
+Readme
+
+# Test ve araç cache'leri
+.pytest_cache/
+.coverage
+htmlcov/

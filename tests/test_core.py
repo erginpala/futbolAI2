@@ -286,6 +286,48 @@ class DataMBLockAndMLTests(unittest.TestCase):
         w_m = HybridEnsembleModel.MAX_OVER25_MARKET_ALPHA
         self.assertAlmostEqual(capped, (1.0 - w_m) * 0.60 + w_m * 0.30, places=6)
 
+    def test_six_market_fair_odds_decisions(self):
+        from prediction_service import PredictionService
+
+        fm = FootballModels()
+        dist = fm.probabilities_from_expected_goals(1.90, 1.35, rho=-0.05)
+        mat = dist['ProbMatrix']
+        grid = np.indices(mat.shape)
+        tot = grid[0] + grid[1]
+
+        o15 = float(mat[tot >= 2].sum())
+        o25 = float(mat[tot >= 3].sum())
+        btts = float(mat[(grid[0] >= 1) & (grid[1] >= 1)].sum())
+        btts_o25 = float(mat[(grid[0] >= 1) & (grid[1] >= 1) & (tot >= 3)].sum())
+        ms1_o25 = float(mat[(grid[0] > grid[1]) & (tot >= 3)].sum())
+        ms2_o25 = float(mat[(grid[0] < grid[1]) & (tot >= 3)].sum())
+
+        rows = PredictionService.build_six_market_decisions(
+            final_probs={'HomeWin': dist['HomeWin'], 'Draw': dist['Draw'], 'AwayWin': dist['AwayWin']},
+            over15_prob=o15,
+            over25_prob=o25,
+            btts_prob=btts,
+            btts_and_over25_prob=btts_o25,
+            ms1_and_over25_prob=ms1_o25,
+            ms2_and_over25_prob=ms2_o25,
+        )
+        self.assertEqual(len(rows), 13)
+        expected_picks = [
+            'MS 1', 'MS X', 'MS 2',
+            'MS 1.5 Üst', 'MS 1.5 Alt',
+            'MS 2.5 Üst', 'MS 2.5 Alt',
+            'MS KG Var', 'MS KG Yok',
+            '2.5 Üst & KG Var',
+            'MS 1 & 2.5 Üst', 'MS X & 2.5 Üst', 'MS 2 & 2.5 Üst',
+        ]
+        self.assertEqual([r['pick'] for r in rows], expected_picks)
+        self.assertGreaterEqual(o15, o25)
+        self.assertLessEqual(btts_o25, min(o25, btts) + 1e-9)
+        self.assertAlmostEqual(sum(r['prob'] for r in rows if r['group'] == 6), o25, places=6)
+        for r in rows:
+            self.assertIn(r['action'], ('OYNA', 'ORANA GÖRE', 'OYNAMA'))
+            self.assertGreaterEqual(r['min_value_odd'], r['fair_odd'])
+
 
 if __name__ == '__main__':
     unittest.main()

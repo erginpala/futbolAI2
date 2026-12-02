@@ -12,6 +12,7 @@ update_data.py - Otomatik Maç Sonuçları, Canlı Fikstür & Oran ve DataMB Gü
 import io
 import os
 import shutil
+import time
 import urllib.error
 import urllib.request
 from glob import glob
@@ -75,6 +76,27 @@ def _parse_fd_csv(raw_bytes: bytes) -> pd.DataFrame:
     return pd.DataFrame()
 
 
+def _safe_write_bytes(target_path: str, payload: bytes, retries: int = 8, delay: float = 0.4) -> tuple[bool, str | None]:
+    """
+    OneDrive ve Windows Defender anlık dosya kilitlemelerine ([WinError 5] / [WinError 32])
+    karşı dayanıklı yazma yardımcısı. Geçici .tmp dosyası oluşturmadan doğrudan bellekteki
+    veriyi yeniden deneme (retry) mekanizmasıyla diske yazar.
+    """
+    last_err = None
+    for attempt in range(retries):
+        try:
+            with open(target_path, "wb") as f:
+                f.write(payload)
+            return True, None
+        except PermissionError as e:
+            last_err = str(e)
+            time.sleep(delay * (1.0 + 0.3 * attempt))
+        except OSError as e:
+            last_err = str(e)
+            time.sleep(delay)
+    return False, last_err
+
+
 def _detect_latest_excel_and_code(data_dir: str = ".") -> tuple[str | None, str | None, str | None]:
     files = sorted(glob(os.path.join(data_dir, "all-euro-data-????-????.xlsx")))
     if not files:
@@ -123,7 +145,13 @@ def update_upcoming_fixtures(data_dir: str = ".", verbose: bool = True) -> dict:
     if "Div" in df.columns:
         df = df[df["Div"].isin(SUPPORTED_DIVISIONS)].copy()
 
-    df.to_csv(out_path, index=False, encoding="utf-8")
+    csv_bytes = df.to_csv(index=False).encode("utf-8")
+    ok_w, err_w = _safe_write_bytes(out_path, csv_bytes)
+    if not ok_w:
+        if verbose:
+            print(f"  [!] Bülten dosyası yazılamadı (açık olabilir): {err_w}")
+        return {"ok": False, "fixtures_count": 0, "path": out_path}
+
     if verbose:
         dmin = str(df["Date"].min())[:10] if "Date" in df.columns and not df.empty else "?"
         dmax = str(df["Date"].max())[:10] if "Date" in df.columns and not df.empty else "?"
@@ -220,12 +248,34 @@ def update_season_results(data_dir: str = ".", verbose: bool = True) -> dict:
     if total_added > 0:
         backup_path = os.path.join(data_dir, "squad_cache", os.path.basename(excel_path) + ".bak")
         os.makedirs(os.path.dirname(backup_path), exist_ok=True)
-        shutil.copy2(excel_path, backup_path)
-        temp_excel = excel_path + ".tmp.xlsx"
-        with pd.ExcelWriter(temp_excel, engine="openpyxl") as writer:
+        try:
+            shutil.copy2(excel_path, backup_path)
+        except OSError:
+            pass
+
+        # OneDrive klasörlerinde .tmp.xlsx rename kilidini ([WinError 5]) tamamen önlemek için
+        # Excel dosyasını önce RAM'de (BytesIO) oluşturup tek seferde güvenli yazıyoruz.
+        buf = io.BytesIO()
+        with pd.ExcelWriter(buf, engine="openpyxl") as writer:
             for sheet_name, sheet_df in existing_sheets.items():
                 sheet_df.to_excel(writer, sheet_name=sheet_name, index=False)
-        os.replace(temp_excel, excel_path)
+
+        stale_tmp = excel_path + ".tmp.xlsx"
+        if os.path.exists(stale_tmp):
+            try:
+                os.remove(stale_tmp)
+            except OSError:
+                pass
+
+        ok_write, write_err = _safe_write_bytes(excel_path, buf.getvalue())
+        if not ok_write:
+            if verbose:
+                print(
+                    f"  [!] Dosya kilitli olduğu için kaydedilemedi ({os.path.basename(excel_path)}).\n"
+                    f"      Excel açıksa kapatıp tekrar '99' tuşlayın. (Detay: {write_err})"
+                )
+            return {"ok": False, "added_matches": 0, "updated_leagues": 0}
+
         DataLoader.clear_cache()
         if verbose:
             print(f"  [✓] {updated_leagues} ligde toplam +{total_added} yeni maç eklendi!")

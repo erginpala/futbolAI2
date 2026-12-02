@@ -1,4 +1,4 @@
- """
+"""
 prediction_service.py - Futbol AI Tek Merkezli Tahmin, Kalibrasyon ve +EV Tarama Motoru
 =======================================================================================
 Tüm olasılık, Dixon-Coles MLE, Saf Futbol ML Ensemble, Shin marj arındırması,
@@ -419,9 +419,15 @@ class PredictionService:
             for idx in top12_idx
         ]
 
+        over15_prob = float(prob_matrix[total_goals >= 2].sum())
         over25_prob = float(prob_matrix[total_goals >= 3].sum())
         over35_prob = float(prob_matrix[total_goals >= 4].sum())
         btts_prob = float(prob_matrix[(indices[0] >= 1) & (indices[1] >= 1)].sum())
+        btts_and_over25_prob = float(
+            prob_matrix[(indices[0] >= 1) & (indices[1] >= 1) & (total_goals >= 3)].sum()
+        )
+        ms1_and_over25_prob = float(prob_matrix[(indices[0] > indices[1]) & (total_goals >= 3)].sum())
+        ms2_and_over25_prob = float(prob_matrix[(indices[0] < indices[1]) & (total_goals >= 3)].sum())
 
         ht_results = {
             "1": float(np.sum(np.tril(ht_matrix, -1))),
@@ -559,6 +565,20 @@ class PredictionService:
                 if signals_ou25[i]["is_suspicious_trap"] and signals_ou25[i]["ev"] >= 0.025:
                     suspicious_warnings.append(f"[{ou_labels[i]}] {signals_ou25[i]['trap_reason']}")
 
+        six_market_decisions = self.build_six_market_decisions(
+            final_probs=final_probs,
+            over15_prob=over15_prob,
+            over25_prob=over25_prob,
+            btts_prob=btts_prob,
+            btts_and_over25_prob=btts_and_over25_prob,
+            ms1_and_over25_prob=ms1_and_over25_prob,
+            ms2_and_over25_prob=ms2_and_over25_prob,
+            market_odds=market_odds,
+            signals_1x2=signals_1x2,
+            ou25_odds=ou25_odds,
+            signals_ou25=signals_ou25,
+        )
+
         commentary = self.generate_match_commentary(
             home_team=t1,
             away_team=t2,
@@ -621,6 +641,7 @@ class PredictionService:
             "pure_over25_prob": pure_over25_prob,
             "market_over25_prob": market_over25_prob,
             "bfe_over25_prob": bfe_over25_prob,
+            "over15_prob": over15_prob,
             "over25_prob": over25_prob,
             "ou25_odds": ou25_odds,
             "ou25_fair_odds": ou25_fair_odds,
@@ -631,6 +652,10 @@ class PredictionService:
             "suspicious_warnings": suspicious_warnings,
             "over35_prob": over35_prob,
             "btts_prob": btts_prob,
+            "btts_and_over25_prob": btts_and_over25_prob,
+            "ms1_and_over25_prob": ms1_and_over25_prob,
+            "ms2_and_over25_prob": ms2_and_over25_prob,
+            "six_market_decisions": six_market_decisions,
             "prob_matrix": prob_matrix,
             "top_scores": top_scores,
             "ht_results": ht_results,
@@ -791,6 +816,257 @@ class PredictionService:
         }
         opportunities.sort(key=lambda item: item["ev_pct"], reverse=True)
         return opportunities[:top_n]
+
+    @staticmethod
+    def build_six_market_decisions(
+        final_probs: dict,
+        over15_prob: float,
+        over25_prob: float,
+        btts_prob: float,
+        btts_and_over25_prob: float,
+        ms1_and_over25_prob: float,
+        ms2_and_over25_prob: float,
+        market_odds: tuple | None = None,
+        signals_1x2: tuple | None = None,
+        ou25_odds: tuple | None = None,
+        signals_ou25: tuple | None = None,
+    ) -> list[dict]:
+        """
+        Adil Oran ve minimum değer eşiğine göre 6 ana bahis market grubunun
+        TÜM alt seçenekleri (toplam 13 satır) için OYNA / ORANA GÖRE / OYNAMA üretir:
+        [1] MS 1, MS X, MS 2
+        [2] MS 1.5 Üst, MS 1.5 Alt
+        [3] MS 2.5 Üst, MS 2.5 Alt
+        [4] MS KG Var, MS KG Yok
+        [5] 2.5 Üst & KG Var
+        [6] MS 1 & 2.5 Üst, MS X & 2.5 Üst, MS 2 & 2.5 Üst
+        """
+        rows: list[dict] = []
+
+        def _cap_odd(val: float) -> float:
+            return min(float(val), 99.0)
+
+        def _fmt_o(val: float) -> str:
+            return f"{val:.2f}" if val < 10.0 else f"{val:.1f}"
+
+        def _eval_with_live_odd(p: float, min_o: float, odd: float, is_trap: bool):
+            ev = ((p * odd) - 1.0) * 100.0
+            if is_trap and ev >= 2.5:
+                return ev, "OYNAMA", f"OYNAMA (Şüpheli {_fmt_o(odd)}!)"
+            if odd >= min_o and not is_trap:
+                return ev, "OYNA", f"OYNA (Büro {_fmt_o(odd)} +%{ev:.0f})"
+            return ev, "OYNAMA", f"OYNAMA (Büro {_fmt_o(odd)}<{_fmt_o(min_o)})"
+
+        # ── [1] MAÇ SONUCU: MS 1, MS X, MS 2 ─────────────────────────
+        probs_1x2 = (
+            float(final_probs["HomeWin"]),
+            float(final_probs["Draw"]),
+            float(final_probs["AwayWin"]),
+        )
+        codes_1x2 = ("MS 1", "MS X", "MS 2")
+        for idx_1x2 in range(3):
+            p = max(probs_1x2[idx_1x2], 1e-6)
+            fair_o = _cap_odd(1.0 / p)
+            min_o = _cap_odd(1.04 / p)
+            live_o = float(market_odds[idx_1x2]) if market_odds else None
+            ev_pct = None
+            if live_o is not None:
+                trap = bool(signals_1x2 and signals_1x2[idx_1x2]["is_suspicious_trap"])
+                ev_pct, act, ver = _eval_with_live_odd(p, min_o, live_o, trap)
+            else:
+                if idx_1x2 == 1:  # Beraberlik
+                    if p >= 0.33:
+                        act, ver = "ORANA GÖRE", f"SADECE >= {_fmt_o(min_o)} İSE OYNA"
+                    else:
+                        act, ver = "OYNAMA", f"OYNAMA (Düşük %{p*100:.0f})"
+                else:  # MS 1 veya MS 2
+                    if p >= 0.54:
+                        act, ver = "OYNA", f"OYNA (Oran >= {_fmt_o(min_o)} ise)"
+                    elif p >= 0.42:
+                        act, ver = "ORANA GÖRE", f"SADECE >= {_fmt_o(min_o)} İSE OYNA"
+                    else:
+                        act, ver = "OYNAMA", f"OYNAMA (Düşük %{p*100:.0f})"
+
+            rows.append({
+                "group": 1,
+                "id": "1X2",
+                "market_name": "Maç Sonucu",
+                "pick": codes_1x2[idx_1x2],
+                "prob": p,
+                "fair_odd": fair_o,
+                "min_value_odd": min_o,
+                "market_odd": live_o,
+                "ev_pct": ev_pct,
+                "action": act,
+                "verdict": ver,
+            })
+
+        # ── [2] TOPLAM 1.5 GOL: MS 1.5 ÜST, MS 1.5 ALT ───────────────
+        for is_over, pick_lbl, raw_p in (
+            (True, "MS 1.5 Üst", float(over15_prob)),
+            (False, "MS 1.5 Alt", 1.0 - float(over15_prob)),
+        ):
+            p = max(raw_p, 1e-6)
+            fair_o, min_o = _cap_odd(1.0 / p), _cap_odd(1.04 / p)
+            if is_over:
+                if p >= 0.76:
+                    act, ver = "OYNA", f"OYNA (Oran >= {_fmt_o(min_o)} ise)"
+                elif p >= 0.69:
+                    act, ver = "ORANA GÖRE", f"SADECE >= {_fmt_o(min_o)} İSE OYNA"
+                else:
+                    act, ver = "OYNAMA", f"OYNAMA (Alt Riski %{(1.0-p)*100:.0f})"
+            else:
+                if p >= 0.42:
+                    act, ver = "OYNA", f"OYNA (Oran >= {_fmt_o(min_o)} ise)"
+                elif p >= 0.33:
+                    act, ver = "ORANA GÖRE", f"SADECE >= {_fmt_o(min_o)} İSE OYNA"
+                else:
+                    act, ver = "OYNAMA", f"OYNAMA (Düşük %{p*100:.0f})"
+
+            rows.append({
+                "group": 2,
+                "id": "OU15",
+                "market_name": "Toplam 1.5 Gol",
+                "pick": pick_lbl,
+                "prob": p,
+                "fair_odd": fair_o,
+                "min_value_odd": min_o,
+                "market_odd": None,
+                "ev_pct": None,
+                "action": act,
+                "verdict": ver,
+            })
+
+        # ── [3] TOPLAM 2.5 GOL: MS 2.5 ÜST, MS 2.5 ALT ───────────────
+        ou_probs = (float(over25_prob), 1.0 - float(over25_prob))
+        ou_codes = ("MS 2.5 Üst", "MS 2.5 Alt")
+        for idx_ou in range(2):
+            p = max(ou_probs[idx_ou], 1e-6)
+            fair_o, min_o = _cap_odd(1.0 / p), _cap_odd(1.04 / p)
+            live_o = float(ou25_odds[idx_ou]) if ou25_odds else None
+            ev_pct = None
+            if live_o is not None:
+                trap = bool(signals_ou25 and signals_ou25[idx_ou]["is_suspicious_trap"])
+                ev_pct, act, ver = _eval_with_live_odd(p, min_o, live_o, trap)
+            else:
+                if p >= 0.57:
+                    act, ver = "OYNA", f"OYNA (Oran >= {_fmt_o(min_o)} ise)"
+                elif p >= 0.525:
+                    act, ver = "ORANA GÖRE", f"SADECE >= {_fmt_o(min_o)} İSE OYNA"
+                elif p >= 0.46:
+                    act, ver = "OYNAMA", f"OYNAMA (Sınırda %{p*100:.0f})"
+                else:
+                    act, ver = "OYNAMA", f"OYNAMA (Düşük %{p*100:.0f})"
+
+            rows.append({
+                "group": 3,
+                "id": "OU25",
+                "market_name": "Toplam 2.5 Gol",
+                "pick": ou_codes[idx_ou],
+                "prob": p,
+                "fair_odd": fair_o,
+                "min_value_odd": min_o,
+                "market_odd": live_o,
+                "ev_pct": ev_pct,
+                "action": act,
+                "verdict": ver,
+            })
+
+        # ── [4] KARŞILIKLI GOL: MS KG VAR, MS KG YOK ─────────────────
+        for pick_lbl, raw_p in (
+            ("MS KG Var", float(btts_prob)),
+            ("MS KG Yok", 1.0 - float(btts_prob)),
+        ):
+            p = max(raw_p, 1e-6)
+            fair_o, min_o = _cap_odd(1.0 / p), _cap_odd(1.05 / p)
+            if p >= 0.60:
+                act, ver = "OYNA", f"OYNA (Oran >= {_fmt_o(min_o)} ise)"
+            elif p >= 0.55:
+                act, ver = "ORANA GÖRE", f"SADECE >= {_fmt_o(min_o)} İSE OYNA"
+            elif p >= 0.46:
+                act, ver = "OYNAMA", f"OYNAMA (Yazı-tura %{p*100:.0f})"
+            else:
+                act, ver = "OYNAMA", f"OYNAMA (Düşük %{p*100:.0f})"
+
+            rows.append({
+                "group": 4,
+                "id": "BTTS",
+                "market_name": "Karşılıklı Gol",
+                "pick": pick_lbl,
+                "prob": p,
+                "fair_odd": fair_o,
+                "min_value_odd": min_o,
+                "market_odd": None,
+                "ev_pct": None,
+                "action": act,
+                "verdict": ver,
+            })
+
+        # ── [5] BİRLEŞİK: 2.5 ÜST & KG VAR ───────────────────────────
+        p5 = max(float(btts_and_over25_prob), 1e-6)
+        fair5, min5 = _cap_odd(1.0 / p5), _cap_odd(1.05 / p5)
+        if p5 >= 0.50:
+            act5, ver5 = "OYNA", f"OYNA (Oran >= {_fmt_o(min5)} ise)"
+        elif p5 >= 0.42:
+            act5, ver5 = "ORANA GÖRE", f"SADECE >= {_fmt_o(min5)} İSE OYNA"
+        else:
+            act5, ver5 = "OYNAMA", f"OYNAMA (Düşük %{p5*100:.0f})"
+
+        rows.append({
+            "group": 5,
+            "id": "BTTS_O25",
+            "market_name": "2.5 Üst & KG Var",
+            "pick": "2.5 Üst & KG Var",
+            "prob": p5,
+            "fair_odd": fair5,
+            "min_value_odd": min5,
+            "market_odd": None,
+            "ev_pct": None,
+            "action": act5,
+            "verdict": ver5,
+        })
+
+        # ── [6] BİRLEŞİK: MS 1 & 2.5 ÜST, MS X & 2.5 ÜST, MS 2 & 2.5 ÜST
+        msx_and_over25_prob = max(
+            0.0,
+            float(over25_prob) - float(ms1_and_over25_prob) - float(ms2_and_over25_prob),
+        )
+        combo_items = (
+            ("MS 1 & 2.5 Üst", float(ms1_and_over25_prob), False),
+            ("MS X & 2.5 Üst", float(msx_and_over25_prob), True),
+            ("MS 2 & 2.5 Üst", float(ms2_and_over25_prob), False),
+        )
+        for pick_lbl, raw_p, is_draw_combo in combo_items:
+            p = max(raw_p, 1e-6)
+            fair_o, min_o = _cap_odd(1.0 / p), _cap_odd(1.05 / p)
+            if is_draw_combo:
+                if p >= 0.12:
+                    act, ver = "ORANA GÖRE", f"SADECE >= {_fmt_o(min_o)} İSE OYNA"
+                else:
+                    act, ver = "OYNAMA", f"OYNAMA (Düşük %{p*100:.0f})"
+            else:
+                if p >= 0.43:
+                    act, ver = "OYNA", f"OYNA (Oran >= {_fmt_o(min_o)} ise)"
+                elif p >= 0.34:
+                    act, ver = "ORANA GÖRE", f"SADECE >= {_fmt_o(min_o)} İSE OYNA"
+                else:
+                    act, ver = "OYNAMA", f"OYNAMA (Düşük %{p*100:.0f})"
+
+            rows.append({
+                "group": 6,
+                "id": "MS_O25",
+                "market_name": "MS + 2.5 Üst",
+                "pick": pick_lbl,
+                "prob": p,
+                "fair_odd": fair_o,
+                "min_value_odd": min_o,
+                "market_odd": None,
+                "ev_pct": None,
+                "action": act,
+                "verdict": ver,
+            })
+
+        return rows
 
     @staticmethod
     def generate_match_commentary(

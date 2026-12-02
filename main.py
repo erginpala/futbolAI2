@@ -390,6 +390,55 @@ def render_prediction_report(res: dict):
             _safe_print(_box_line("  " + w, W, Fore.GREEN))
     _safe_print(Fore.GREEN + "└" + "─" * (W - 2) + "┘" + Style.RESET_ALL)
 
+    # ── CARD 9: ADİL ORANA GÖRE 6 MARKET OYNA / OYNAMA TABLOSU ───────
+    six_decisions = res.get("six_market_decisions") or []
+    if six_decisions:
+        def _fmt_fair_pair(f_odd: float, m_odd: float) -> str:
+            f_str = f"{f_odd:4.2f}" if f_odd < 10.0 else f"{f_odd:4.1f}"
+            m_str = f"{m_odd:4.2f}" if m_odd < 10.0 else f"{m_odd:4.1f}"
+            return f"{f_str} ({m_str}+)"
+
+        _safe_print("\n" + _box_top("ADİL ORANA GÖRE 6 MARKET OYNA / OYNAMA TABLOSU", W, Fore.CYAN))
+        header_txt = f"{'Grp':<4}{'Tercih':<17}{'Olas.':<6}{'Adil (Min+)':<13}{'Sistem Kararı'}"
+        _safe_print(_box_line(Fore.WHITE + Style.BRIGHT + header_txt + Style.RESET_ALL, W, Fore.CYAN))
+        _safe_print(Fore.CYAN + "├" + "─" * (W - 2) + "┤" + Style.RESET_ALL)
+
+        prev_group = None
+        for item in six_decisions:
+            grp = item.get("group", 0)
+            if prev_group is not None and grp != prev_group:
+                _safe_print(Fore.CYAN + "├" + "─" * (W - 2) + "┤" + Style.RESET_ALL)
+            grp_tag = f"[{grp}] " if grp != prev_group else "    "
+            prev_group = grp
+
+            action = item["action"]
+            if action == "OYNA":
+                icon = "★" if item.get("market_odd") else "✓"
+                col = Fore.GREEN
+            elif action == "ORANA GÖRE":
+                icon = "⚖"
+                col = Fore.YELLOW
+            else:
+                icon = "✗"
+                col = Fore.RED
+
+            pick_s = f"{item['pick']:<16}"
+            prob_s = f"%{item['prob'] * 100:4.1f}"
+            fair_s = _fmt_fair_pair(item["fair_odd"], item["min_value_odd"])
+            verd_s = f"{col}{icon} {item['verdict']}{Style.RESET_ALL}"
+            line_s = f"{grp_tag}{col}{pick_s}{Style.RESET_ALL} {prob_s} {fair_s:<12} {verd_s}"
+            _safe_print(_box_line(line_s, W, Fore.CYAN))
+
+        _safe_print(Fore.CYAN + "├" + "─" * (W - 2) + "┤" + Style.RESET_ALL)
+        _safe_print(
+            _box_line(
+                Fore.YELLOW + "Not: Büro oranınız 'Min+' değerinin üzerindeyse +EV değer taşır." + Style.RESET_ALL,
+                W,
+                Fore.CYAN,
+            )
+        )
+        _safe_print(Fore.CYAN + "└" + "─" * (W - 2) + "┘" + Style.RESET_ALL)
+
 
 def run_roi_report_ui():
     clear_screen()
